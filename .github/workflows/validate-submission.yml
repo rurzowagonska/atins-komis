@@ -1,0 +1,617 @@
+name: Validate student submission
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+  workflow_dispatch:
+    inputs:
+      student_login:
+        description: 'GitHub login studenta do testu'
+        required: true
+        type: string
+
+      repository:
+        description: 'Repozytorium w formacie OWNER/REPO'
+        required: true
+        type: string
+
+      branch:
+        description: 'Branch do sprawdzenia'
+        required: true
+        type: string
+        default: 'main'
+
+      milestone:
+        description: "Profil zg\u0142oszenia: M1, M2, TB lub ZPWC"
+        required: true
+        type: string
+        default: 'M1'
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  validate:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.issue.pull_request == null &&
+        github.event.comment.user.type != 'Bot'
+      )
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate submission
+        id: validate
+        uses: actions/github-script@v7
+        env:
+          PRECHECK_READ_TOKEN: ${{ secrets.ATINS_PRECHECK_READ_TOKEN }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+
+            const isManualTest = context.eventName === 'workflow_dispatch';
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            let issue = context.payload.issue;
+            let comment = context.payload.comment;
+            let body = comment?.body || '';
+            let login = comment?.user?.login || '';
+            let milestone = '';
+            let repoOwner = '';
+            let repoName = '';
+            let branch = '';
+
+            const validationMarkerId = isManualTest
+              ? `TEST-${context.runId}`
+              : comment?.id;
+
+
+            const postValidationComment = async (responseBody) => {
+              if (isManualTest) {
+                core.info('[TEST MODE] Comment not posted.');
+                return;
+              }
+
+              try {
+                await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body: responseBody });
+              } catch {
+                throw new Error('Validation comment could not be published.');
+              }
+            };
+            if (isManualTest) {
+              login = String(context.payload.inputs?.student_login || '').trim();
+              milestone = String(context.payload.inputs?.milestone || 'M1').trim().toUpperCase();
+              branch = String(context.payload.inputs?.branch || 'main').trim();
+
+              const manualRepo = String(context.payload.inputs?.repository || '').trim();
+              const repoMatch = manualRepo.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+
+              if (!/^(?:M\d+|TB|ZPWC)$/i.test(milestone)) {
+                throw new Error('Invalid milestone profile.');
+              }
+              if (!login) {
+                throw new Error('student_login is required.');
+              }
+              if (!repoMatch) {
+                throw new Error('repository must use OWNER/REPO format.');
+              }
+              if (!branch) {
+                throw new Error('branch is required.');
+              }
+
+              repoOwner = repoMatch[1];
+              repoName = repoMatch[2];
+
+              core.info('Manual validation started.');
+            } else {
+              // Only milestone Issues, e.g. "M1 \u2014 ..."
+              const milestoneMatch = issue.title.match(/^((?:M\d+)|TB|ZPWC)\b/i);
+              if (!milestoneMatch) {
+                core.info('Not a milestone Issue; skipped.');
+                return;
+              }
+
+              milestone = milestoneMatch[1].toUpperCase();
+
+              // Only formal submission comments.
+              const submissionPattern = new RegExp(
+                `\\b${milestone}\\s*[\u2014-]\\s*(?:oddane do weryfikacji|aktualny stan pracy przes\u0142any)\\b`,
+                'i'
+              );
+
+              if (!submissionPattern.test(body)) {
+                core.info('Comment is not a formal milestone submission; skipped.');
+                return;
+              }
+            }
+
+            // Load roster and confirm that the commenter is a student.
+            const rosterPath = path.join(
+              process.env.GITHUB_WORKSPACE,
+              '.github',
+              'atins-roster.json'
+            );
+
+            let rosterData;
+            try {
+              rosterData = JSON.parse(fs.readFileSync(rosterPath, 'utf8').replace(/^\uFEFF/, ''));
+            } catch {
+              throw new Error('Submission roster is unavailable.');
+            }
+
+            const normalize = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+            const rosterKey = milestone === 'TB' ? 'TB' : milestone === 'ZPWC' ? 'CHMURA' : 'students';
+            const students = new Set(
+              (Array.isArray(rosterData?.[rosterKey]) ? rosterData[rosterKey] : []).map(normalize)
+            );
+            if (!normalize(login) || !students.has(normalize(login))) {
+              core.info('Submission outside authorized roster; skipped.');
+              return;
+            }
+
+            if (!isManualTest) {
+              // Require explicit declaration that the instructor has repository access.
+              const accessDeclaration = body.match(
+                /Dost[e\u0119]p dla prowadz[a\u0105]cego:\s*(TAK|NIE)/i
+              );
+
+              if (!accessDeclaration) {
+              const marker = `<!-- ATINS-SUBMISSION-VALIDATION-${validationMarkerId} -->`;
+              const response = [
+                `@${login} zg\u0142oszenie **${milestone}** wymaga uzupe\u0142nienia.`,
+                '',
+                'Brakuje deklaracji dost\u0119pu dla prowadz\u0105cego.',
+                '',
+                'U\u017Cyj formatu:',
+                `\`${milestone} \u2014 oddane do weryfikacji\``,
+                '`Repo/branch: OWNER/REPO \u2014 BRANCH`',
+                '`Dost\u0119p dla prowadz\u0105cego: TAK`',
+                '',
+                'Samo zg\u0142oszenie nie jest jeszcze potwierdzeniem dost\u0119pno\u015Bci artefaktu.',
+                '',
+                marker
+              ].join('\n');
+
+              await postValidationComment(response);
+
+              core.notice('Submission: access declaration missing.');
+              return;
+            }
+
+            if (accessDeclaration[1].toUpperCase() !== 'TAK') {
+              const marker = `<!-- ATINS-SUBMISSION-VALIDATION-${validationMarkerId} -->`;
+              const response = [
+                `@${login} zg\u0142oszenie **${milestone}** zosta\u0142o zapisane, ale artefakt nie jest jeszcze dost\u0119pny do weryfikacji.`,
+                '',
+                'W komentarzu wskazano: `Dost\u0119p dla prowadz\u0105cego: NIE`.',
+                '',
+                'Udost\u0119pnij repozytorium prowadz\u0105cemu, a nast\u0119pnie edytuj zg\u0142oszenie na:',
+                '`Dost\u0119p dla prowadz\u0105cego: TAK`',
+                '',
+                'Brak dost\u0119pu nie oznacza automatycznie braku wykonanej pracy \u2014 oznacza brak mo\u017Cliwo\u015Bci jej weryfikacji.',
+                '',
+                marker
+              ].join('\n');
+
+              await postValidationComment(response);
+
+              core.notice('Submission: instructor access declared as NO.');
+              return;
+            }
+            }
+
+            // ------------------------------------------------------------
+            // Parse repository / branch from known submission formats.
+            // Accepted examples:
+            // Repo/branch: owner/repo/main
+            // Repo/branch: owner/repo \u2014 main
+            // Repo/branch: owner/repo - main
+            // Repo/branch: repo-name/main
+            // Branch: branch-name
+            // URL may also be present: https://github.com/owner/repo
+            // ------------------------------------------------------------
+
+            if (!isManualTest) {
+            const githubUrl = body.match(
+              /https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[\/\s]|$)/i
+            );
+
+            const repoBranchLine = body.match(
+              /Repo\/branch:\s*([^\r\n]+)/i
+            );
+
+            const branchOnly = body.match(
+              /(?:^|\n)\s*Branch:\s*([A-Za-z0-9._\/-]+)\s*(?:$|\n)/i
+            );
+
+            if (githubUrl) {
+              repoOwner = githubUrl[1];
+              repoName = githubUrl[2];
+            }
+
+            if (repoBranchLine) {
+              const raw = repoBranchLine[1]
+                .replace(/https?:\/\/github\.com\/\S+/ig, '')
+                .replace(/@[\w.-]+/g, '')
+                .trim();
+
+              // owner/repo \u2014 branch  OR owner/repo - branch
+              let m = raw.match(
+                /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\s*[\u2014-]\s*([A-Za-z0-9._\/-]+)$/
+              );
+              if (m) {
+                repoOwner ||= m[1];
+                repoName ||= m[2];
+                branch = m[3];
+              } else {
+                // owner/repo/branch
+                m = raw.match(
+                  /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9._\/-]+)$/
+                );
+                if (m) {
+                  repoOwner ||= m[1];
+                  repoName ||= m[2];
+                  branch = m[3];
+                } else {
+                  // repo/branch -> assume commenter owns repo
+                  m = raw.match(
+                    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9._\/-]+)$/
+                  );
+                  if (m) {
+                    repoOwner ||= login;
+                    repoName ||= m[1];
+                    branch = m[2];
+                  }
+                }
+              }
+            }
+
+            if (!branch && branchOnly) {
+              branch = branchOnly[1];
+            }
+            }
+
+            // Legacy "Branch: LOGIN" without repository cannot be fully validated.
+            if (!repoName && branch) {
+              const marker = `<!-- ATINS-SUBMISSION-VALIDATION-${validationMarkerId} -->`;
+              const response = [
+                `@${login} zg\u0142oszenie **${milestone}** zosta\u0142o zapisane, ale nie mog\u0119 jeszcze zweryfikowa\u0107 artefaktu.`,
+                '',
+                'Podano branch bez repozytorium.',
+                '',
+                'Prosz\u0119 uzupe\u0142ni\u0107 komentarz w formacie:',
+                `\`${milestone} \u2014 oddane do weryfikacji\``,
+                '`Repo/branch: OWNER/REPO \u2014 BRANCH`',
+                '',
+                'Je\u017Celi repozytorium jest prywatne, konto prowadz\u0105cego musi mie\u0107 do niego dost\u0119p.',
+                '',
+                marker
+              ].join('\n');
+
+              await postValidationComment(response);
+
+              core.notice('Submission: repository missing.');
+              return;
+            }
+
+            if (!repoOwner || !repoName || !branch) {
+              const marker = `<!-- ATINS-SUBMISSION-VALIDATION-${validationMarkerId} -->`;
+              const response = [
+                `@${login} zg\u0142oszenie **${milestone}** wymaga uzupe\u0142nienia.`,
+                '',
+                'Nie uda\u0142o si\u0119 jednoznacznie odczyta\u0107 repozytorium i brancha.',
+                '',
+                'U\u017Cyj formatu:',
+                `\`${milestone} \u2014 oddane do weryfikacji\``,
+                '`Repo/branch: OWNER/REPO \u2014 BRANCH`',
+                '',
+                marker
+              ].join('\n');
+
+              await postValidationComment(response);
+
+              core.notice('Submission: repo/branch could not be parsed.');
+              return;
+            }
+
+            const isStaticPrecheck = ['TB', 'ZPWC'].includes(milestone);
+            const requestedRepository = normalize(repoOwner + '/' + repoName);
+            const validRepository = value => /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}\/[a-z0-9_.-]{1,100}$/.test(value) &&
+              !/\/(?:\.|\.\.|.*\.git)$/.test(value);
+            const validBranch = /^[A-Za-z0-9._/-]+$/.test(branch) &&
+              !branch.split('/').some(part => ['', '.', '..'].includes(part));
+            const requireInstructorReview = async reason => {
+              core.notice(reason);
+              await postValidationComment([
+                'Status techniczny: `MANUAL_REVIEW_REQUIRED`',
+                'Zgloszenie wymaga weryfikacji przez prowadzacego.'
+              ].join('\n'));
+            };
+
+            if (!validRepository(requestedRepository) || !validBranch) {
+              await requireInstructorReview('INVALID_REPOSITORY_OR_BRANCH');
+              return;
+            }
+
+            // Authorize repository access before using any privileged credential.
+            const mappings = Object.entries(rosterData.repositories || {})
+              .filter(([key]) => normalize(key) === normalize(login));
+            const assigned = mappings.length === 1 ? normalize(mappings[0][1]) : '';
+            const authorizedRepository = mappings.length === 1 && validRepository(assigned) &&
+              assigned === requestedRepository;
+            if ((isStaticPrecheck || mappings.length > 0) && !authorizedRepository) {
+              await requireInstructorReview('REPOSITORY_AUTHORIZATION_REQUIRED');
+              return;
+            }
+
+            const readToken = authorizedRepository ? process.env.PRECHECK_READ_TOKEN?.trim() : '';
+            if (isStaticPrecheck && !readToken) {
+              await requireInstructorReview('PRECHECK_READ_CREDENTIAL_REQUIRED');
+              return;
+            }
+            if (readToken) core.setSecret(readToken);
+
+            const getRepositoryData = async suffix => {
+              const endpoint = `/repos/${encodeURIComponent(repoOwner)}/${encodeURIComponent(repoName)}${suffix}`;
+              const headers = {
+                'Accept': 'application/vnd.github+json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'ATINS-submission-validator'
+              };
+              if (readToken) headers.Authorization = `Bearer ${readToken}`;
+
+              try {
+                const response = await fetch(`https://api.github.com${endpoint}`, {
+                  method: 'GET', headers, redirect: 'error'
+                });
+                if (!response.ok) {
+                    core.notice(`REPOSITORY_API_HTTP_${response.status}`);
+                    return null;
+                  }
+                  return await response.json();
+              } catch {
+                throw new Error('Repository validation request failed.');
+              }
+            };
+
+            const repository = await getRepositoryData('');
+            const isPublicRepository = repository?.visibility === 'public' && repository.private === false;
+            if (!repository || normalize(repository.full_name) !== requestedRepository ||
+                !['public', 'private', 'internal'].includes(repository.visibility) ||
+                typeof repository.private !== 'boolean' || (!isPublicRepository && !readToken)) {
+              await requireInstructorReview('REPOSITORY_ACCESS_NOT_VERIFIED');
+              return;
+            }
+
+            const branchData = await getRepositoryData(`/branches/${encodeURIComponent(branch)}`);
+            const headSha = branchData?.commit?.sha;
+            if (typeof headSha !== 'string' || !/^[a-f0-9]{40}$/i.test(headSha)) {
+              await requireInstructorReview('BRANCH_HEAD_NOT_VERIFIED');
+              return;
+            }
+
+            if (isStaticPrecheck) {
+              // The checkout consumes these outputs within this job only.
+              for (const value of [repoOwner + '/' + repoName, repoName, headSha]) {
+                if (value.length >= 4) core.setSecret(value);
+              }
+              core.setOutput('repository', repoOwner + '/' + repoName);
+              core.setOutput('head_sha', headSha);
+              core.setOutput('precheck_profile', milestone);
+            }
+
+            if (!isPublicRepository) {
+              await requireInstructorReview('PRIVATE_SUBMISSION_VERIFIED');
+              return;
+            }
+
+            // Success: artefact is reachable.
+            const marker = [
+              '<!-- ATINS-READY-FOR-REVIEW',
+              `student=${login}`,
+              `milestone=${milestone}`,
+              `repo=${repoOwner}/${repoName}`,
+              `branch=${branch}`,
+              `head=${headSha.slice(0, 7)}`,
+              `submissionIssue=${issue?.number || ''}`,
+              '-->'
+            ].join(' ');
+            const response = [
+              `@${login} \u2705 zg\u0142oszenie **${milestone}** jest technicznie dost\u0119pne do weryfikacji.`,
+              '',
+              `Repo: \`${repoOwner}/${repoName}\``,
+              `Branch: \`${branch}\``,
+              `HEAD: \`${headSha.slice(0, 7)}\``,
+              'Widoczno\u015B\u0107 repo: `public`',
+              '',
+              'Status techniczny: `READY_FOR_REVIEW`',
+              '',
+              'To potwierdza dost\u0119pno\u015B\u0107 artefaktu. Nie jest to jeszcze ocena jako\u015Bci ani kompletno\u015Bci zg\u0142oszenia.',
+              '',
+              marker
+            ].join('\n');
+
+            await postValidationComment(response);
+
+            core.notice('Submission validation completed.');
+
+            if (isManualTest) {
+              await core.summary
+                .addHeading('Submission validation test')
+                .addRaw('Status: READY_FOR_REVIEW\n')
+                .write();
+            }
+
+      - name: Checkout authorized submission
+        if: steps.validate.outputs.precheck_profile != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.validate.outputs.repository }}
+          ref: ${{ steps.validate.outputs.head_sha }}
+          token: ${{ secrets.ATINS_PRECHECK_READ_TOKEN }}
+          path: student-repo
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Run static technical precheck
+        if: steps.validate.outputs.precheck_profile != ''
+        shell: pwsh
+        env:
+          PRECHECK_PROFILE: ${{ steps.validate.outputs.precheck_profile }}
+          EXPECTED_HEAD: ${{ steps.validate.outputs.head_sha }}
+          AI_SDK_REVIEW: ${{ vars.ATINS_AI_SDK_REVIEW }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = Join-Path $env:GITHUB_WORKSPACE 'student-repo'
+          try {
+            $actual = git -C $repo rev-parse HEAD 2>$null
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $env:EXPECTED_HEAD) { throw 'CHECKOUT_FAILED' }
+
+            git -C $repo config --local --name-only --get-regexp '^(http\..*\.extraheader|credential\..*|core\.sshcommand)$' *> $null
+            if ($LASTEXITCODE -ne 1) { throw 'CHECKOUT_CREDENTIAL_CHECK_FAILED' }
+
+            $tree = @(git -C $repo ls-tree -r HEAD 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $tree -match '^(120000|160000) ') { throw 'UNSUPPORTED_TREE' }
+
+            $tools = Join-Path $env:GITHUB_WORKSPACE 'tools'
+            $aiSdkReview = $env:AI_SDK_REVIEW -eq 'true'
+
+            switch ($env:PRECHECK_PROFILE) {
+              'TB' { $script = 'ATINS-Prepare-TB.ps1' }
+              'ZPWC' { $script = 'ATINS-Prepare-ZPWC.ps1' }
+              default { throw 'UNSUPPORTED_PRECHECK_PROFILE' }
+            }
+
+            $reportsRoot = Join-Path $env:GITHUB_WORKSPACE 'reports'
+
+            if (Get-Item -LiteralPath $reportsRoot -Force -ErrorAction SilentlyContinue) {
+              throw 'PREEXISTING_REPORT_DIRECTORY'
+            }
+
+            $global:LASTEXITCODE = 0
+
+            & (Join-Path $tools $script) -RepoPath $repo -StaticOnly -AiSdkReview:$aiSdkReview *> $null
+
+            $callSuccess = $?
+
+            if (-not $callSuccess -or $global:LASTEXITCODE -ne 0) {
+              throw 'PRECHECK_WRAPPER_FAILED'
+            }
+            [Console]::WriteLine('STATIC_PRECHECK_COMPLETED')
+          }
+          catch {
+            [Console]::WriteLine('STATIC_PRECHECK_FAILED')
+            exit 1
+          }
+
+      - name: Encrypt authorized precheck report
+        if: success() && steps.validate.outputs.precheck_profile != ''
+        shell: pwsh
+        env:
+          PRECHECK_PROFILE: ${{ steps.validate.outputs.precheck_profile }}
+          REPORT_PUBLIC_CERT: ${{ vars.ATINS_REPORT_PUBLIC_CERT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $expectedHash = 'EF46C573685BE32831EAD39FDB160823B75947C6D514DDD9C80BF79C653BCD9A'
+
+            $certBytes = [Convert]::FromBase64String($env:REPORT_PUBLIC_CERT)
+            $certPath = Join-Path $env:RUNNER_TEMP 'atins-public.cer'
+
+            [IO.File]::WriteAllBytes($certPath, $certBytes)
+
+            $actualHash = (Get-FileHash -LiteralPath $certPath -Algorithm SHA256).Hash
+
+            if ($actualHash -cne $expectedHash) {
+              throw 'CERTIFICATE_INTEGRITY_FAILED'
+            }
+
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certPath)
+
+            if ($cert.HasPrivateKey -or
+                $cert.NotAfter -le (Get-Date) -or
+                $cert.NotBefore -gt (Get-Date)) {
+              throw 'CERTIFICATE_INVALID'
+            }
+
+            $reportDir = Join-Path $env:GITHUB_WORKSPACE 'reports/student-repo'
+
+            switch ($env:PRECHECK_PROFILE) {
+              'TB' {
+                $reportName = '_ATINS_PRECHECK_TB.txt'
+              }
+              'ZPWC' {
+                $reportName = '_ATINS_PRECHECK_ZPWC_COMBINED.txt'
+              }
+              default {
+                throw 'UNSUPPORTED_REPORT_PROFILE'
+              }
+            }
+
+            $reportsRoot = Join-Path $env:GITHUB_WORKSPACE 'reports'
+
+            foreach ($directory in @($reportsRoot, $reportDir)) {
+              $item = Get-Item -LiteralPath $directory -Force
+
+              if (-not $item.PSIsContainer -or
+                  ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'REPORT_DIRECTORY_INVALID'
+              }
+            }
+
+            $reportPath = Join-Path $reportDir $reportName
+
+            if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+              throw 'REPORT_MISSING'
+            }
+
+            $report = Get-Item -LiteralPath $reportPath
+
+            if ($report.Length -le 0 -or
+                ($report.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw 'REPORT_INVALID'
+            }
+
+            $destination = Join-Path $env:RUNNER_TEMP 'atins-precheck-report.cms'
+
+            Protect-CmsMessage `
+              -To $certPath `
+              -LiteralPath $reportPath `
+              -OutFile $destination
+
+            if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) {
+              throw 'ENCRYPTED_REPORT_MISSING'
+            }
+
+            if ((Get-Item -LiteralPath $destination).Length -le 0) {
+              throw 'ENCRYPTED_REPORT_EMPTY'
+            }
+
+            Write-Host 'REPORT_ENCRYPTION_COMPLETED'
+          }
+          catch {
+            Write-Host 'REPORT_ENCRYPTION_FAILED'
+            exit 1
+          }
+
+      - name: Upload encrypted precheck report
+        if: success() && steps.validate.outputs.precheck_profile != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: atins-precheck-report
+          path: ${{ runner.temp }}/atins-precheck-report.cms
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
